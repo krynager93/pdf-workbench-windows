@@ -1,0 +1,35 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- Windows desktop shell for PDF Workbench.
+       Targets .NET Framework 4.8 (built into Windows 10/11) and uses the
+       Microsoft Edge WebView2 runtime that ships with Windows 11, so the
+       finished app needs nothing else installed and runs fully offline. -->
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net48</TargetFramework>
+    <LangVersion>latest</LangVersion>
+    <PlatformTarget>x64</PlatformTarget>
+    <AssemblyName>PDFWorkbench</AssemblyName>
+    <RootNamespace>PdfWorkbench</RootNamespace>
+    <ApplicationIcon>app.ico</ApplicationIcon>
+    <Product>PDF Workbench</Product>
+    <AssemblyTitle>PDF Workbench</AssemblyTitle>
+    <Description>Offline PDF reader and editor</Description>
+    <Version>1.0.0</Version>
+    <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Reference Include="System.Windows.Forms" />
+    <Reference Include="System.Drawing" />
+    <Reference Include="System.Web.Extensions" />
+    <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.*" />
+  </ItemGroup>
+
+  <!-- The editor itself (HTML + offline libraries) is copied next to the exe -->
+  <ItemGroup>
+    <Content Include="..\pdf-workbench.html" Link="wwwroot\index.html" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="..\lib\*.js" Link="wwwroot\lib\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
+</Project>

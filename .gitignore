@@ -1,0 +1,8 @@
+# Build output (recreated by install.ps1)
+app/bin/
+app/obj/
+
+# Editor and machine-specific files
+.vs/
+*.user
+.claude/settings.local.json

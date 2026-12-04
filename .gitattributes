@@ -1,0 +1,5 @@
+* text=auto
+
+# Third-party libraries: keep byte-for-byte as downloaded
+lib/*.js -text -diff
+*.ico binary
