@@ -1,5 +1,7 @@
 // Tests of the editor in a real browser: open a PDF, edit it, save it and look inside the saved file.
-// Run with:  node --test     Needs Node 20 or newer, and Playwright with its Chromium (npm install -g playwright).
+// Run with:  node --test     Needs Node 20 or newer and Playwright, once:
+//   npm install -g playwright && npx playwright install chromium
+// Node doesn't look in the global folder by itself, so point it there: set NODE_PATH to what `npm root -g` prints.
 // The test PDFs are made here with the bundled pdf-lib, so there are no fixture files.
 const { test, before, after } = require('node:test'), assert = require('node:assert/strict');
 const http = require('node:http'), fs = require('node:fs'), path = require('node:path');
@@ -233,6 +235,7 @@ test('search finds text that the PDF stores in pieces', async t => {
   assert.equal((await find('today invoice'))[0], '1 match on 1 page');
   assert.equal((await find('left right'))[0], '1 match on 1 page');
   assert.equal((await find('leftright'))[0], 'No matches');
+  assert.deepEqual(await ed.p.evaluate(() => { const { low } = searchText([{ str: 'İstanbul Ł' }]); return [low.length, low.includes(lowerCase('İSTANBUL ł'))]; }), [10, true]);
 });
 
 /* ---------- saving keeps the document ---------- */

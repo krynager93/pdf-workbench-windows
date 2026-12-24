@@ -1159,14 +1159,15 @@ function invalidateSearch() {
   clearTimeout(searchT);
   return ++searchSeq;
 }
+// Lower case, but never longer: 'İ' would become two characters, and the matches after it would be off
+const lowerCase = s => s.replace(/[^]/g, ch => { const l = ch.toLowerCase(); return l.length === 1 ? l : ch; });
 // PDF text comes in pieces that can break anywhere, even inside a word. Join them the way they read: a space
 // only where there is a gap or a new line. `at` leads from each character back to its piece, for highlighting.
 function searchText(items) {
   let low = '', shown = '', prev = null; const at = [];
   const add = (ch, item, i) => {
     if (/\s/.test(ch)) { if (!low || low.endsWith(' ')) return; ch = ' '; }
-    const l = ch.toLowerCase();
-    low += l.length === ch.length ? l : ch; shown += ch; at.push({ item, i });
+    low += lowerCase(ch); shown += ch; at.push({ item, i });
   };
   for (const it of items) {
     if (typeof it.str !== 'string') continue;
@@ -1200,7 +1201,7 @@ function matchRects(at, start, end) {
 }
 async function runSearch(jumpToFirst = false) {
   const seq = invalidateSearch();
-  const raw = $('#searchInput').value.trim(), q = raw.replace(/\s+/g, ' ').toLowerCase();
+  const raw = $('#searchInput').value.trim(), q = lowerCase(raw.replace(/\s+/g, ' '));
   searchHits.clear();
   const out = $('#searchResults'); out.innerHTML = '';
   if (!q) { $('#searchInfo').textContent = ''; redrawAll(); return; }
