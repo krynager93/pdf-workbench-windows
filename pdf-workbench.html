@@ -405,18 +405,35 @@ function openFiles(files, append) {
 async function doOpenFiles(files, append) {
   files = files.filter(f => f.type === 'application/pdf' || /\.pdf$/i.test(f.name));
   if (!files.length) { toast('Please choose a PDF file'); return; }
+  // Files take a moment to load and the user can switch tabs meanwhile, so nothing changes until a file is
+  // ready, and merged pages go to the tab the merge was started in.
   if (append && pages.length) {           // Merge: add pages to the current tab
-    const before = snap(); let added = 0;
+    const tab = activeTab, loaded = [];
     for (const f of files) {
       setBusy(`Adding ${f.name}…`);
-      try { added += await addSource(f); }
+      try { loaded.push(await loadSource(f)); }
       catch (e) { console.error(e); toast(`Couldn't open "${f.name}". It may be damaged or not a PDF.`, 5000); }
     }
     setBusy(null);
-    if (added) { pushUndo(before); rebuildAll(); toast(`Added ${added} page${added > 1 ? 's' : ''}`); }
+    if (!loaded.length) return;
+    if (!tabs.includes(tab)) { loaded.forEach(s => s.doc.destroy()); toast('The tab was closed, so nothing was merged.', 4000); return; }
+    const live = tab === activeTab;
+    if (live) commitEdit();
+    const into = live ? { sources, pages } : tab, before = JSON.stringify(into.pages);
+    let added = 0;
+    for (const s of loaded) added += addSource(s, into);
+    if (live) { pushUndo(before); rebuildAll(); }
+    else { tab.undoStack.push(before); tab.redoStack = []; tab.dirty = true; tab.revision++; markDirty(dirty); }
+    toast(`Added ${added} page${added > 1 ? 's' : ''}` + (live ? '' : ` to "${tab.baseName}"`));
     return;
   }
   for (const f of files) {                 // Open: each file gets its own tab
+    setBusy(`Opening ${f.name}…`);
+    let src = null;
+    try { src = await loadSource(f); }
+    catch (e) { console.error(e); toast(`Couldn't open "${f.name}". It may be damaged or not a PDF.`, 5000); }
+    setBusy(null);
+    if (!src) continue;
     if (pages.length || dirty) newTab();   // reuse the current tab only if it's empty
     commitEdit();
     sources = []; pages = []; images = {}; textCache = new Map(); searchHits = new Map();
@@ -424,16 +441,12 @@ async function doOpenFiles(files, append) {
     baseName = f.name.replace(/\.pdf$/i, '');
     invalidateSearch();
     $('#searchInput').value = ''; $('#searchResults').innerHTML = ''; $('#searchInfo').textContent = '';
-    setBusy(`Opening ${f.name}…`);
-    try { await addSource(f); }
-    catch (e) { console.error(e); toast(`Couldn't open "${f.name}". It may be damaged or not a PDF.`, 5000); }
-    setBusy(null);
-    if (!pages.length) { baseName = 'New tab'; if (tabs.length > 1) { closeTab(activeTab.id); continue; } }
+    addSource(src, { sources, pages });
     $('#empty').classList.toggle('hidden', pages.length > 0);
     markDirty(false); updUndo(); currentPageId = pages[0]?.id; fitWidth(true); rebuildThumbs(); updateCount(); viewer.scrollTop = 0;
   }
 }
-async function addSource(file) {
+async function loadSource(file) {
   await workerReady;
   const bytes = new Uint8Array(await file.arrayBuffer());
   const task = pdfjsLib.getDocument({ data: bytes.slice(), isEvalSupported: false });
@@ -443,10 +456,13 @@ async function addSource(file) {
   };
   const doc = await task.promise;
   const proxies = await Promise.all(Array.from({ length: doc.numPages }, (_, i) => doc.getPage(i + 1)));
-  const src = sources.length;
-  sources.push({ name: file.name, bytes, doc, proxies });
-  for (let i = 0; i < doc.numPages; i++) pages.push({ id: nid('p'), src, index: i, rotation: 0, annots: [] });
-  return doc.numPages;
+  return { name: file.name, bytes, doc, proxies };
+}
+function addSource(src, into) {   // adds a loaded file's pages to `into` (a tab, or the live document); returns how many
+  const at = into.sources.length, n = src.proxies.length;
+  into.sources.push(src);
+  for (let i = 0; i < n; i++) into.pages.push({ id: nid('p'), src: at, index: i, rotation: 0, annots: [] });
+  return n;
 }
 
 /* ---------- viewer ---------- */
@@ -462,7 +478,6 @@ function rebuildViewer() {
   commitEdit();
   for (const pv of pageViews.values()) pv.task?.cancel();
   io.disconnect(); pagesEl.innerHTML = ''; pageViews.clear();
-  const r = dpr();
   for (const p of pages) {
     const vp = proxyOf(p).getViewport({ scale: zoom, rotation: rotOf(p) });
     const el = document.createElement('div'); el.className = 'page'; el.dataset.id = p.id;
@@ -471,7 +486,6 @@ function rebuildViewer() {
     const tl = document.createElement('div'); tl.className = 'textLayer';
     const ov = document.createElement('canvas'); ov.className = 'overlay';
     const controls = document.createElement('div'); controls.className = 'pdf-controls';
-    ov.width = Math.round(vp.width * r); ov.height = Math.round(vp.height * r);
     el.append(canvas, tl, ov, controls); pagesEl.append(el);
     const pv = { id: p.id, el, canvas, tl, ov, controls, vp, rendered: false, renderId: 0, task: null, bboxes: new Map() };
     pageViews.set(p.id, pv);
@@ -481,12 +495,14 @@ function rebuildViewer() {
     ov.addEventListener('pointercancel', e => onUp(pv, e));
     ov.addEventListener('dblclick', e => onDbl(pv, e));
     io.observe(el);
-    drawOverlay(pv);
   }
 }
 async function renderPv(pv) {
   const p = getPage(pv.id); if (!p) return;
   pv.rendered = true;
+  // The overlay only takes memory while its page is near the screen: in a long document that's gigabytes otherwise
+  const r = dpr(); pv.ov.width = Math.round(pv.vp.width * r); pv.ov.height = Math.round(pv.vp.height * r);
+  drawOverlay(pv);
   const renderId = ++pv.renderId;
   const isCurrent = () => pv.renderId === renderId && pageViews.get(pv.id) === pv;
   const proxy = proxyOf(p);
@@ -516,7 +532,7 @@ async function renderPv(pv) {
 function unrenderPv(pv) {
   if (pv.controls.contains(document.activeElement)) document.activeElement.blur();
   ++pv.renderId;
-  pv.task?.cancel(); pv.task = null; pv.canvas.width = 0; pv.canvas.height = 0;
+  pv.task?.cancel(); pv.task = null; pv.canvas.width = 0; pv.canvas.height = 0; pv.ov.width = 0; pv.ov.height = 0;
   pv.tl.replaceChildren(); pv.controls.replaceChildren(); pv.rendered = false;
 }
 function getText(p) {
@@ -644,7 +660,7 @@ const handlePos = bb => [bb.x + bb.w + 4, bb.y + bb.h + 4];
 const norm = d => ((d % 360) + 360) % 360;
 
 function drawOverlay(pv) {
-  const p = getPage(pv.id); if (!p) return;
+  const p = getPage(pv.id); if (!p || !pv.rendered) return;   // pages out of view have no overlay (see renderPv)
   const r = dpr(), ctx = pv.ov.getContext('2d');
   ctx.setTransform(r, 0, 0, r, 0, 0);
   ctx.clearRect(0, 0, pv.ov.width, pv.ov.height);
@@ -884,18 +900,37 @@ function commitEdit() {
 function cancelEdit() { if (!editing) return; const { pv, ta } = editing; editing = null; ta.remove(); drawOverlay(pv); }
 
 /* ---------- images ---------- */
+// A JPEG's EXIF orientation: 1 is upright, 0 means it couldn't be read. Browsers turn a photo upright to
+// show it, but a PDF shows the pixels as stored.
+function jpegOrientation(b) {
+  const d = new DataView(b.buffer, b.byteOffset, b.byteLength);
+  try {
+    for (let i = 2; i + 4 <= b.length && b[i] === 0xFF;) {
+      const marker = b[i + 1];
+      if (marker === 0xFF) { i++; continue; }   // padding
+      if (marker === 0xDA) break;               // the picture itself starts here
+      if (marker === 0xE1 && d.getUint32(i + 4) === 0x45786966) {   // "Exif"
+        const tiff = i + 10, le = d.getUint16(tiff) === 0x4949, ifd = tiff + d.getUint32(tiff + 4, le);
+        for (let k = 0, n = d.getUint16(ifd, le); k < n; k++)
+          if (d.getUint16(ifd + 2 + k * 12, le) === 0x112) return d.getUint16(ifd + 10 + k * 12, le);
+      }
+      i += 2 + d.getUint16(i + 2);
+    }
+  } catch { return 0; }
+  return 1;
+}
 async function loadImage(f) {
   const url = URL.createObjectURL(f), el = new Image();
   try { el.src = url; await el.decode(); }
   finally { URL.revokeObjectURL(url); }
   const w = el.naturalWidth || 300, h = el.naturalHeight || 150;
-  let bytes, kind;
-  if (f.type === 'image/jpeg') { bytes = new Uint8Array(await f.arrayBuffer()); kind = 'jpg'; }
-  else {
+  let bytes = new Uint8Array(await f.arrayBuffer()), kind = 'jpg';
+  const jpeg = f.type === 'image/jpeg';
+  if (!jpeg || jpegOrientation(bytes) !== 1) {   // anything but an upright JPEG is redrawn as it looks on screen
     const c = document.createElement('canvas'); c.width = w; c.height = h;
     c.getContext('2d').drawImage(el, 0, 0, w, h);
-    const blob = await new Promise(r => c.toBlob(r, 'image/png'));
-    bytes = new Uint8Array(await blob.arrayBuffer()); kind = 'png';
+    const blob = await new Promise(r => c.toBlob(r, jpeg ? 'image/jpeg' : 'image/png', .95));
+    bytes = new Uint8Array(await blob.arrayBuffer()); if (!jpeg) kind = 'png';
   }
   return { el, bytes, kind, w, h };
 }
@@ -1124,9 +1159,50 @@ function invalidateSearch() {
   clearTimeout(searchT);
   return ++searchSeq;
 }
+// Lower case, but never longer: 'İ' becomes an 'i' and a separate dot, and the matches after it would be off
+const lowerCase = s => s.replace(/[^]/g, ch => ch.toLowerCase()).replace(/i\u0307/g, 'i');
+// PDF text comes in pieces that can break anywhere, even inside a word. Join them the way they read: a space
+// only where there is a gap or a new line. `at` leads from each character back to its piece, for highlighting.
+function searchText(items) {
+  let low = '', shown = '', prev = null; const at = [];
+  const add = (ch, item, i) => {
+    if (/\s/.test(ch)) { if (!low || low.endsWith(' ')) return; ch = ' '; }
+    if (ch === '\u0307' && low.endsWith('i')) return;
+    low += lowerCase(ch); shown += ch; at.push({ item, i });
+  };
+  for (const it of items) {
+    if (typeof it.str !== 'string') continue;
+    if (it.str) {
+      if (prev && gapBetween(prev, it)) add(' ', null, 0);
+      for (let i = 0; i < it.str.length; i++) add(it.str[i], it, i);
+      prev = it;
+    }
+    if (it.hasEOL) add(' ', null, 0);
+  }
+  return { low, shown, at };
+}
+function gapBetween(a, b) {
+  if (!a.transform || !b.transform) return true;
+  const [ux, uy, , , ax, ay] = a.transform, fs = Math.hypot(ux, uy) || 1, cos = ux / fs, sin = uy / fs;
+  const dx = b.transform[4] - ax - cos * a.width, dy = b.transform[5] - ay - sin * a.width;
+  const along = dx * cos + dy * sin, across = Math.abs(dy * cos - dx * sin);
+  return across > fs * .5 || along > fs * .15 || along < -fs;
+}
+function matchRects(at, start, end) {
+  const rects = [];
+  for (let k = start; k < end;) {
+    const { item, i } = at[k]; let last = i;
+    for (k++; k < end && at[k].item === item; k++) last = at[k].i;
+    if (!item?.transform) continue;   // a gap, or XFA text, which has no position
+    const t = item.transform, h = Math.hypot(t[2], t[3]) || item.height || 10, len = item.str.length;
+    const x = t[4] + item.width * i / len;
+    rects.push({ x1: x, y1: t[5] - h * .22, x2: x + item.width * (last + 1 - i) / len, y2: t[5] + h * .88 });
+  }
+  return rects;
+}
 async function runSearch(jumpToFirst = false) {
   const seq = invalidateSearch();
-  const raw = $('#searchInput').value.trim(), q = raw.toLowerCase();
+  const raw = $('#searchInput').value.trim(), q = lowerCase(raw.replace(/\s+/g, ' '));
   searchHits.clear();
   const out = $('#searchResults'); out.innerHTML = '';
   if (!q) { $('#searchInfo').textContent = ''; redrawAll(); return; }
@@ -1135,28 +1211,18 @@ async function runSearch(jumpToFirst = false) {
   for (let i = 0; i < pages.length; i++) {
     const p = pages[i], tc = await getText(p);
     if (seq !== searchSeq) return;
-    const items = tc.items.filter(it => it.str);
-    const joined = items.map(it => it.str).join(' '), low = joined.toLowerCase();
-    let count = 0, idx = low.indexOf(q), first = idx;
-    while (idx !== -1) { count++; idx = low.indexOf(q, idx + q.length); }
+    const { low, shown, at } = searchText(tc.items);
+    const first = low.indexOf(q), rects = [];
+    let count = 0;
+    for (let k = first; k !== -1; k = low.indexOf(q, k + q.length)) { count++; rects.push(...matchRects(at, k, k + q.length)); }
     if (!count) continue;
     total += count;
-    const rects = [];
-    for (const it of items) {
-      const s = it.str.toLowerCase(), t = it.transform, h = Math.hypot(t[2], t[3]) || it.height || 10, len = it.str.length;
-      let k = s.indexOf(q);
-      while (k !== -1) {
-        const x = t[4] + it.width * k / len, w = it.width * q.length / len;
-        rects.push({ x1: x, y1: t[5] - h * .22, x2: x + w, y2: t[5] + h * .88 });
-        k = s.indexOf(q, k + q.length);
-      }
-    }
     searchHits.set(p.id, rects);
     const b = document.createElement('button'); b.className = 'result';
     const head = document.createElement('b'); head.textContent = `Page ${i + 1}` + (count > 1 ? ` · ${count} matches` : '');
     const sn = document.createElement('span');
     const st = Math.max(0, first - 30);
-    sn.textContent = (st > 0 ? '…' : '') + joined.slice(st, first + q.length + 40) + '…';
+    sn.textContent = (st > 0 ? '…' : '') + shown.slice(st, first + q.length + 40) + '…';
     b.append(head, sn); b.addEventListener('click', () => scrollToPage(p.id));
     out.append(b);
   }
@@ -1179,37 +1245,215 @@ document.querySelectorAll('.tabs button').forEach(b => b.addEventListener('click
 /* ---------- saving ---------- */
 const hexRgb = h => { const n = parseInt(h.slice(1), 16); return rgb((n >> 16 & 255) / 255, (n >> 8 & 255) / 255, (n & 255) / 255); };
 const box = a => ({ x: Math.min(a.x1, a.x2), y: Math.min(a.y1, a.y2), width: Math.abs(a.x2 - a.x1), height: Math.abs(a.y2 - a.y1) });
-function cleanText(s, font) {
-  return [...s.replace(/\t/g, '    ')].map(ch => { try { font.widthOfTextAtSize(ch, 10); return ch; } catch { return '?'; } }).join('');
+
+// Make `order` the document's page list. Pages are hung straight off the root page tree; values they
+// inherited from intermediate tree nodes (resources, page size, rotation) are copied onto them first.
+function setPageOrder(doc, order) {
+  const { PDFName, PDFNumber } = PDFLib;
+  const pagesRef = doc.catalog.get(PDFName.of('Pages'));
+  for (const pg of order) {
+    for (const k of ['Resources', 'MediaBox', 'CropBox', 'Rotate']) {
+      const key = PDFName.of(k);
+      if (!pg.node.get(key)) { const v = pg.node.getInheritableAttribute(key); if (v) pg.node.set(key, v); }
+    }
+  }
+  for (const pg of order) pg.node.set(PDFName.of('Parent'), pagesRef);
+  const root = doc.catalog.Pages();
+  root.set(PDFName.of('Kids'), doc.context.obj(order.map(pg => pg.ref)));
+  root.set(PDFName.of('Count'), PDFNumber.of(order.length));
+  doc.pageCache.invalidate();
 }
-async function buildPdf({ pages, sources, images }) {
-  const out = await PDFDocument.create();
-  const loaded = {};
-  for (const p of pages) {
-    if (loaded[p.src]) continue;
-    try { loaded[p.src] = await PDFDocument.load(sources[p.src].bytes.slice(), { updateMetadata: false }); }
-    catch (e) {
-      if (/encrypt/i.test(e.message)) throw new Error(`"${sources[p.src].name}" is encrypted; saving edited copies of encrypted PDFs isn't supported.`);
-      throw e;
+
+/* ---------- deleted pages ----------
+   A page taken out of the page list is still in the file if anything points to it: a link, a bookmark, a form
+   field, an accessibility tag. These functions remove what belonged to a deleted page and every pointer to it,
+   so that removeUnusedObjects then drops the page itself. `dead` holds the references of the removed objects. */
+function removeDeletedPages(doc, gone) {
+  if (!gone.length) return;
+  const { PDFName, PDFArray } = PDFLib, dead = new Set(gone.map(pg => pg.ref.toString())), annots = new Set();
+  for (const pg of gone) {
+    const list = pg.node.lookupMaybe(PDFName.of('Annots'), PDFArray);
+    if (list) for (let i = 0; i < list.size(); i++) annots.add(list.lookup(i));
+  }
+  dropWidgets(doc, w => annots.has(w.dict) || dead.has(String(w.dict.get(PDFName.of('P')))), dead);
+  pruneTags(doc, dead);
+  unlink(doc, dead);
+}
+// Take form widgets (a field's boxes on the pages) out of the form. A field with none left goes too, with its value.
+function dropWidgets(doc, isGone, dead) {
+  const { PDFName, PDFArray } = PDFLib, N = PDFName.of;
+  if (!doc.catalog.get(N('AcroForm'))) return;   // no form (getForm() would add an empty one)
+  const form = doc.getForm();
+  for (const field of form.getFields()) {
+    const widgets = field.acroField.getWidgets(), gone = new Set(widgets.filter(isGone).map(w => w.dict));
+    if (!gone.size) continue;
+    if (gone.size === widgets.length) { form.acroForm.removeField(field.acroField); dead.add(field.ref.toString()); continue; }
+    const kids = field.acroField.dict.lookup(N('Kids'), PDFArray);
+    for (let i = kids.size() - 1; i >= 0; i--) if (gone.has(kids.lookup(i))) { dead.add(kids.get(i).toString()); kids.remove(i); }
+  }
+  const order = form.acroForm.dict.lookup(N('CO'));   // calculation order
+  if (order instanceof PDFArray) for (let i = order.size() - 1; i >= 0; i--) if (dead.has(order.get(i).toString())) order.remove(i);
+}
+// Accessibility tags can repeat a page's text, so the tags of deleted pages are removed.
+function pruneTags(doc, dead) {
+  const { PDFName, PDFDict, PDFArray, PDFRef } = PDFLib, N = PDFName.of, ctx = doc.context, seen = new Set();
+  const real = o => o instanceof PDFRef ? ctx.lookup(o) : o, onDead = o => o instanceof PDFRef && dead.has(o.toString());
+  const root = doc.catalog.lookup(N('StructTreeRoot')); if (!(root instanceof PDFDict)) return;
+  const keep = node => {   // false if everything in this tag was on deleted pages
+    if (seen.has(node)) return true; seen.add(node);
+    const page = node.get(N('Pg')), k = node.get(N('K')), list = real(k);
+    if (list === undefined) return !onDead(page);
+    const kids = list instanceof PDFArray ? list.asArray() : [k];
+    const left = kids.filter(kid => {
+      const o = real(kid);
+      if (!(o instanceof PDFDict)) return !onDead(page);
+      if (o.get(N('Type')) === N('MCR') || o.get(N('Type')) === N('OBJR')) return !onDead(o.get(N('Pg')) ?? page);
+      if (keep(o)) return true;
+      if (kid instanceof PDFRef) dead.add(kid.toString());
+      return false;
+    });
+    if (left.length === kids.length) return true;
+    node.set(N('K'), ctx.obj(left));
+    return left.length > 0;
+  };
+  if (!keep(root)) { doc.catalog.delete(N('StructTreeRoot')); doc.catalog.delete(N('MarkInfo')); }
+}
+// Remove every pointer to a dead object, and the links and bookmark targets that led to a dead page.
+function unlink(doc, dead) {
+  const { PDFName, PDFDict, PDFArray, PDFStream, PDFRef, PDFNull } = PDFLib, N = PDFName.of, ctx = doc.context, edits = [];
+  const real = o => o instanceof PDFRef ? ctx.lookup(o) : o;
+  const isDead = o => {
+    if (o instanceof PDFRef && dead.has(o.toString())) return true;
+    o = real(o);
+    if (o instanceof PDFArray) return o.size() > 1 && real(o.get(1)) instanceof PDFName && o.get(0) instanceof PDFRef && dead.has(o.get(0).toString());   // [page /Fit]
+    return o instanceof PDFDict && o.get(N('S')) === N('GoTo') && o.has(N('D')) && isDead(o.get(N('D')));
+  };
+  const visit = o => {
+    if (o instanceof PDFStream) o = o.dict;
+    if (o instanceof PDFDict) for (const [k, v] of o.entries()) isDead(v) ? edits.push(() => o.delete(k)) : visit(v);
+    else if (o instanceof PDFArray) o.asArray().forEach((v, i) => isDead(v) ? edits.push(() => o.set(i, PDFNull)) : visit(v));
+  };
+  for (const [ref, o] of ctx.enumerateIndirectObjects()) if (!dead.has(ref.toString())) visit(o);
+  for (const e of edits) e();
+}
+// Copying a page brings along the pages its links lead to. They aren't in the new document's page list.
+function dropStrayPages(doc) {
+  const { PDFPageLeaf } = PDFLib, listed = new Set(doc.getPages().map(pg => pg.ref.toString()));
+  const stray = doc.context.enumerateIndirectObjects().filter(([ref, o]) => o instanceof PDFPageLeaf && !listed.has(ref.toString()));
+  if (stray.length) unlink(doc, new Set(stray.map(([ref]) => ref.toString())));
+}
+
+/* ---------- drawing on top of a page ----------
+   Page content can save the graphics state (q) without restoring it (Q), which leaves its scale and position
+   in force and moves everything drawn afterwards. Put the page back to normal before adding to it. */
+function openStates(bytes) {   // how many q are still open at the end; Qs with nothing to restore are blanked out
+  const space = c => c <= 32, stop = c => c <= 32 || c === 0x28 || c === 0x29 || c === 0x3C || c === 0x3E || c === 0x5B || c === 0x5D || c === 0x7B || c === 0x7D || c === 0x2F || c === 0x25;
+  const n = bytes.length; let open = 0, extra = false, i = 0;
+  while (i < n) {
+    const c = bytes[i];
+    if (c === 0x28) {   // (string)
+      for (let depth = 1, x; ++i < n && depth;) { x = bytes[i]; if (x === 0x5C) i++; else if (x === 0x28) depth++; else if (x === 0x29) depth--; }
+    }
+    else if (c === 0x25) while (i < n && bytes[i] !== 10 && bytes[i] !== 13) i++;   // % comment
+    else if (c === 0x2F) { i++; while (i < n && !stop(bytes[i])) i++; }              // /Name
+    else if (stop(c)) i++;
+    else {
+      const s = i; while (i < n && !stop(bytes[i])) i++;
+      if (i - s === 1 && c === 0x71) open++;
+      else if (i - s === 1 && c === 0x51) { if (open) open--; else { bytes[s] = 32; extra = true; } }
+      else if (i - s === 2 && c === 0x49 && bytes[s + 1] === 0x44) {   // ID: skip an inline picture's data, up to EI
+        i++;
+        while (i < n && !(bytes[i] === 0x45 && bytes[i + 1] === 0x49 && space(bytes[i - 1]) && (i + 2 >= n || space(bytes[i + 2])))) i++;
+        i += 2;
+      }
     }
   }
-  const copied = {};
-  for (const s in loaded) {
-    const fields = pages.find(p => p.src == s && p.fields)?.fields;
-    if (fields) {
-      const form = loaded[s].getForm();
-      for (const [name, value] of Object.entries(fields)) form.getTextField(name).setText(value);
-      form.flatten();
-    }
-    const idx = [...new Set(pages.filter(p => p.src == s).map(p => p.index))];
-    const cp = await out.copyPages(loaded[s], idx);
-    idx.forEach((ix, k) => copied[s + ':' + ix] = cp[k]);
+  return { open, extra };
+}
+function closePageContent(doc, pg) {
+  const { PDFArray, PDFRawStream, PDFName, decodePDFRawStream } = PDFLib, ctx = doc.context, node = pg.node;
+  let open = 0;
+  try {
+    const c = node.Contents(); if (!c) return;
+    const parts = (c instanceof PDFArray ? c.asArray().map(r => ctx.lookup(r)) : [c]).map(s => s instanceof PDFRawStream ? decodePDFRawStream(s).decode() : s.getUnencodedContents());
+    const all = new Uint8Array(parts.reduce((n, p) => n + p.length + 1, 0));
+    let at = 0; for (const p of parts) { all.set(p, at); at += p.length; all[at++] = 10; }
+    const r = openStates(all); open = r.open;
+    if (r.extra) node.set(PDFName.of('Contents'), ctx.register(ctx.flateStream(all)));
+  } catch (e) { console.warn(e); return; }   // content pdf-lib can't read: leave it as it is
+  node.normalize();   // wraps the content in q … Q
+  if (open) node.Contents().push(ctx.register(ctx.stream('Q\n'.repeat(open))));
+}
+
+/* ---------- building the saved file ---------- */
+// pdf-lib writes every object it holds, even ones nothing points to any more (deleted pages, replaced
+// page contents, the original's object streams). Keep only what can be reached from the document.
+function removeUnusedObjects(doc) {
+  const { PDFRef, PDFDict, PDFArray, PDFStream } = PDFLib, ctx = doc.context, seen = new Set();
+  const stack = [ctx.trailerInfo.Root, ctx.trailerInfo.Info, ctx.trailerInfo.Encrypt].filter(Boolean);
+  while (stack.length) {
+    let o = stack.pop();
+    if (o instanceof PDFRef) { const key = o.toString(); if (seen.has(key)) continue; seen.add(key); o = ctx.lookup(o); }
+    if (o instanceof PDFStream) o = o.dict;
+    if (o instanceof PDFDict) for (const [, v] of o.entries()) stack.push(v);
+    else if (o instanceof PDFArray) stack.push(...o.asArray());
   }
+  for (const [ref] of ctx.enumerateIndirectObjects()) if (!seen.has(ref.toString())) ctx.delete(ref);
+}
+// The PDF's built-in Helvetica only has Western European letters. A line with any others is saved as a
+// picture of the text, so it looks the same as on screen.
+const canEncode = (s, font) => { const known = new Set(font.getCharacterSet()); return [...s].every(ch => known.has(ch.codePointAt(0))); };
+async function textPicture(line, size, color) {
+  const c = document.createElement('canvas'), ctx = c.getContext('2d');
+  ctx.font = `${size}px ${FONT}`;
+  // Room on every side for accents, descenders and slanted letters
+  const pad = size, w = ctx.measureText(line).width + 2 * pad, up = size * 1.6, h = up + size * .8;
+  const k = Math.min(6, 8000 / w);
+  c.width = Math.ceil(w * k); c.height = Math.ceil(h * k);
+  ctx.scale(k, k); ctx.font = `${size}px ${FONT}`; ctx.fillStyle = color; ctx.fillText(line, pad, up);
+  const png = new Uint8Array(await (await new Promise(r => c.toBlob(r, 'image/png'))).arrayBuffer());
+  c.width = c.height = 0;
+  return { png, w, h, left: pad, below: h - up };   // the text starts `left` in and `below` up from the corner
+}
+async function drawTextPicture(out, pg, a, line, x, y) {
+  const t = await textPicture(line, a.size, a.color), th = a.rot * Math.PI / 180, c = Math.cos(th), s = Math.sin(th);
+  pg.drawImage(await out.embedPng(t.png), { x: x - t.left * c + t.below * s, y: y - t.left * s - t.below * c, width: t.w, height: t.h, rotate: degrees(a.rot) });
+}
+async function buildPdf(d) {
+  const used = [...new Set(d.pages.map(p => p.src))], docs = [];
+  for (const s of used) docs.push(await buildSource(d, s, used.length > 1));
+  let out = docs[0];
+  if (used.length > 1) {   // merged tab: copy the finished pages into a new document
+    out = await PDFDocument.create();
+    const copies = [];
+    for (const doc of docs) copies.push(await out.copyPages(doc, doc.getPageIndices()));
+    for (const p of d.pages) out.addPage(copies[used.indexOf(p.src)].shift());
+    dropStrayPages(out);
+  }
+  await out.flush();   // write the fonts and pictures first, so that they count as used
+  removeUnusedObjects(out);
+  return out.save({ updateFieldAppearances: false });   // fillFields has done those
+}
+// One source file with the tab's changes. This edits the original document itself, so its form stays fillable
+// and its bookmarks and metadata survive. Its pages are taken out and put back in the tab's order.
+async function buildSource({ pages: allPages, sources, images }, s, merging) {
+  let out;
+  try { out = await PDFDocument.load(sources[s].bytes.slice(), { updateMetadata: false }); }
+  catch (e) {
+    if (/encrypt/i.test(e.message)) throw new Error(`"${sources[s].name}" is encrypted; saving edited copies of encrypted PDFs isn't supported.`);
+    throw e;
+  }
+  const all = out.getPages(), pages = allPages.filter(p => p.src === s), order = pages.map(p => all[p.index]);
+  const fields = pages.find(p => p.fields)?.fields;
+  if (fields) await fillFields(out, fields);
+  setPageOrder(out, order);
+  removeDeletedPages(out, all.filter(pg => !order.includes(pg)));
+  if (fields && merging) out.getForm().flatten({ updateFieldAppearances: false });   // two forms can't be combined into one
   let font = null; const embedded = {};
-  for (const p of pages) {
-    const pg = copied[p.src + ':' + p.index];
-    out.addPage(pg);
+  for (const [i, p] of pages.entries()) {
+    const pg = order[i];
     if (p.rotation) pg.setRotation(degrees((pg.getRotation().angle + p.rotation) % 360));
+    if (p.annots.length) closePageContent(out, pg);
     for (const a of p.annots) {
       if (a.type === 'highlight') pg.drawRectangle({ ...box(a), color: hexRgb(a.color), opacity: .4, ...(BlendMode ? { blendMode: BlendMode.Multiply } : {}) });
       else if (a.type === 'whiteout') pg.drawRectangle({ ...box(a), color: rgb(1, 1, 1) });
@@ -1221,10 +1465,12 @@ async function buildPdf({ pages, sources, images }) {
       } else if (a.type === 'text') {
         font ||= await out.embedFont(StandardFonts.Helvetica);
         const th = a.rot * Math.PI / 180, lh = a.size * LH;
-        a.text.split('\n').forEach((l, i) => {
-          if (!l) return;
-          pg.drawText(cleanText(l, font), { x: a.x + i * lh * Math.sin(th), y: a.y - i * lh * Math.cos(th), size: a.size, font, color: hexRgb(a.color), rotate: degrees(a.rot) });
-        });
+        for (const [i, raw] of a.text.split('\n').entries()) {
+          if (!raw) continue;
+          const l = raw.replace(/\t/g, '    '), x = a.x + i * lh * Math.sin(th), y = a.y - i * lh * Math.cos(th);
+          if (canEncode(l, font)) pg.drawText(l, { x, y, size: a.size, font, color: hexRgb(a.color), rotate: degrees(a.rot) });
+          else await drawTextPicture(out, pg, a, l, x, y);
+        }
       } else if (a.type === 'image') {
         const img = images[a.img]; if (!img) continue;
         embedded[a.img] ||= img.kind === 'jpg' ? await out.embedJpg(img.bytes) : await out.embedPng(img.bytes);
@@ -1234,7 +1480,45 @@ async function buildPdf({ pages, sources, images }) {
       }
     }
   }
-  return out.save();
+  return out;
+}
+// Store the filled-in values, with the look of each field. Values that Helvetica can't write are drawn as a picture.
+async function fillFields(doc, fields) {
+  const { PDFHexString } = PDFLib, form = doc.getForm(), font = await doc.embedFont(StandardFonts.Helvetica);
+  for (const [name, value] of Object.entries(fields)) {
+    const field = form.getTextField(name), plain = canEncode(value.replace(/[\r\n]/g, ' '), font);
+    field.setText(plain ? value : '');
+    field.updateAppearances(font);
+    if (!plain) {
+      field.acroField.setValue(PDFHexString.fromText(value));
+      for (const w of field.acroField.getWidgets()) await addFieldPicture(doc, w, value, field.isMultiline());
+    }
+    form.markFieldAsClean(field.ref);
+  }
+}
+async function addFieldPicture(doc, widget, value, multiline) {   // on top of the empty field's own background and border
+  const { width: W, height: H } = widget.getRectangle(), pad = 2;
+  const set = +/([\d.]+)\s+Tf/.exec(widget.getDefaultAppearance() || '')?.[1] || 0;
+  const size = set || Math.max(4, Math.min(12, H * .7)), lh = size * LH;
+  const c = document.createElement('canvas'), ctx = c.getContext('2d'), k = Math.min(6, 8000 / Math.max(W, H));
+  c.width = Math.max(1, Math.ceil(W * k)); c.height = Math.max(1, Math.ceil(H * k));
+  ctx.scale(k, k); ctx.font = `${size}px ${FONT}`; ctx.fillStyle = '#000';
+  const lines = [];
+  for (const line of multiline ? value.split(/\r\n|\r|\n/) : [value]) {
+    let row = '';
+    for (const word of multiline ? line.split(/(?<=\s)/) : [line]) {   // wrap at spaces
+      if (row && ctx.measureText(row + word.trimEnd()).width > W - 2 * pad) { lines.push(row); row = ''; }
+      row += word;
+    }
+    lines.push(row);
+  }
+  const top = multiline ? pad + size : H / 2 + size * .35;
+  lines.forEach((l, i) => ctx.fillText(l, pad, top + i * lh));
+  const png = new Uint8Array(await (await new Promise(r => c.toBlob(r, 'image/png'))).arrayBuffer());
+  c.width = c.height = 0;
+  const picture = await doc.embedPng(png), ctxObj = doc.context;
+  widget.setNormalAppearance(ctxObj.register(ctxObj.stream(`q /Empty Do Q q ${W} 0 0 ${H} 0 0 cm /Text Do Q`, {
+    Type: 'XObject', Subtype: 'Form', BBox: [0, 0, W, H], Resources: { XObject: { Empty: widget.getNormalAppearance(), Text: picture.ref } } })));
 }
 function exportDocument(pageState = snap()) {
   return { pages: JSON.parse(pageState), sources: sources.slice(), images: { ...images } };
