@@ -235,7 +235,8 @@ test('search finds text that the PDF stores in pieces', async t => {
   assert.equal((await find('today invoice'))[0], '1 match on 1 page');
   assert.equal((await find('left right'))[0], '1 match on 1 page');
   assert.equal((await find('leftright'))[0], 'No matches');
-  assert.deepEqual(await ed.p.evaluate(() => { const { low } = searchText([{ str: 'İstanbul Ł' }]); return [low.length, low.includes(lowerCase('İSTANBUL ł'))]; }), [10, true]);
+  for (const word of ['İstanbul Ł', 'I\u0307stanbul Ł']) for (const q of ['İSTANBUL ł', 'i\u0307stanbul ł', 'istanbul ł'])
+    assert.deepEqual(await ed.p.evaluate(([word, q]) => { const { low, shown, at } = searchText([{ str: word }]); return [low.indexOf(lowerCase(q)), low.length, shown.length, at.length]; }, [word, q]), [0, 10, 10, 10], q);
 });
 
 /* ---------- saving keeps the document ---------- */
