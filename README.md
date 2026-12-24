@@ -12,7 +12,11 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
 
 The installer builds the app and installs it for your Windows account. Launch **PDF Workbench** from the Start menu. If the build reports missing .NET Framework 4.8 reference assemblies, install the [.NET Framework 4.8 Developer Pack](https://dotnet.microsoft.com/en-us/download/dotnet-framework/net48). If the app asks for WebView2, install the [Evergreen Runtime](https://developer.microsoft.com/en-us/microsoft-edge/webview2/). The first build uses NuGet for the WebView2 SDK. PDF editing runs locally.
 
-Use **Save** to create an edited copy. Image signatures are visual marks. Saved copies turn edited PDF form values into page content.
+Use **Save** to create an edited copy. Image signatures are visual marks. Saved copies keep the form fillable, along with bookmarks and document properties. When PDFs are merged, filled-in values become page content.
+
+## Test
+
+`node --test` runs the editor's tests in Chromium. They need Node 20 or newer and Playwright (`npm install -g playwright`, then `npx playwright install chromium`; set `NODE_PATH` to `npm root -g` if Node can't find it).
 
 ## Bundled libraries
 
